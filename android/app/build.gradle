@@ -1,0 +1,72 @@
+plugins {
+    id "com.android.application"
+    id "kotlin-android"
+    id "dev.flutter.flutter-gradle-plugin"
+}
+
+android {
+    namespace "com.aereality"
+    compileSdk 36
+    ndkVersion "27.0.12077973"
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        applicationId "com.aereality"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+
+        externalNativeBuild {
+            cmake {
+                cppFlags "-std=c++17 -O3 -fexceptions -frtti"
+                arguments "-DANDROID_STL=c++_shared"
+            }
+        }
+
+        ndk {
+            abiFilters "arm64-v8a", "armeabi-v7a"
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file("../../native/CMakeLists.txt")
+            version "3.22.1"
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        debug {
+            signingConfig signingConfigs.debug
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17   // replaces kotlinOptions { jvmTarget = "17" } (removed in Kotlin 2.2)
+    }
+}
+
+flutter {
+    source '../..'
+}
+
+dependencies {
+    // ONNX Runtime for Android (CPU + XNNPACK + NNAPI). Only its native libonnxruntime.so is used: libneuflow_runner.so (native/neuflow_runner.cpp) links it through the C++ API.
+    // KEEP THIS VERSION IN SYNC with ORT_VERSION in .github/workflows/build-apk.yml (the headers CMake compiles against come from the same AAR).
+    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.20.0"
+}
+
+// (the old kotlin-stdlib:1.9.22 pin is gone: the Kotlin plugin adds the matching stdlib itself)

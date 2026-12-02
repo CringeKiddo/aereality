@@ -1,0 +1,27 @@
+# --- NeuFlow / this rewrite -------------------------------------------------------------------------------------------
+# ONNX Runtime headers + libs: CI downloads the onnxruntime-android AAR into here (see .github/workflows/build-apk.yml). Tens of MB, never commit.
+native/third_party/
+# PyTorch checkpoints are NOT used by the app (only the exported .onnx in assets/models/ is). They are 100+ MB: GitHub rejects files over 100 MB.
+*.pth
+*.pt
+# The compiled shader (plain module or split bundle) is produced by CI from assets/shaders/aereality_core.comp
+assets/shaders/*.spv
+
+# --- Flutter / Android build output ---------------------------------------------------------------------------------
+build/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+.gradle/
+**/android/.gradle/
+**/android/local.properties
+**/android/**/GeneratedPluginRegistrant.*
+*.apk
+*.aab
+*.iml
+.idea/
+.cxx/
+native/tests/*.o

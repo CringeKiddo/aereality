@@ -1,0 +1,151 @@
+name: Build AEReality APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          # Pinned: the newest stable can move to build tooling this project is not set up for. 3.47.x needs AGP >= 8.11.1, Gradle >= 8.14, Kotlin >= 2.2.20
+          # (set in android/settings.gradle and android/gradle/wrapper/gradle-wrapper.properties) and Dart >= 3.10 (ffmpeg_kit_extended_flutter 0.6.2).
+          flutter-version: '3.47.x'
+          channel: 'stable'
+
+      - name: Install glslang and compile shader (plain module + split per-pass bundle)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools spirv-tools
+          mkdir -p assets/shaders
+
+          # 1. The plain single module. A compile error in the shader fails the build HERE, with the line number. It is also the fallback below.
+          glslangValidator -V assets/shaders/aereality_core.comp -o assets/shaders/aereality_core.spv
+          FULL=$(stat -c %s assets/shaders/aereality_core.spv)
+          echo "plain module: $FULL bytes"
+
+          # 2. SPLIT: one small module per pass. The phone's driver compiles a pipeline in one go and ran out of memory (about 2 GB) compiling the single big module on the
+          #    first boot. Each pass is built with -DPASS_ID=<n> (u_passIndex becomes a constant) and then dead-code-stripped, so the driver only ever sees one pass at a time.
+          #    The pass list is every pass number the app dispatches (18 / 19 / 20 / 30 are reserved and have no code: do NOT add them, they would build the full grade).
+          #    Only the dead-code passes are used, on purpose: no inlining (spirv-opt -O / -Os inline every function and can make the module BIGGER).
+          PASSES="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 21 22 23 24 25 26 27 28 29 31 32 33 34 35 36 37"
+          OPT="--eliminate-dead-branches --eliminate-dead-functions --eliminate-dead-code-aggressive --eliminate-dead-const --strip-debug"
+          rm -rf /tmp/passes && mkdir -p /tmp/passes
+          SPLIT_OK=1
+          BIGGEST=0
+          for p in $PASSES; do
+            glslangValidator -V -DPASS_ID=$p assets/shaders/aereality_core.comp -o /tmp/passes/raw_$p.spv || { echo "::warning::glslang failed for pass $p"; SPLIT_OK=0; break; }
+            spirv-opt $OPT /tmp/passes/raw_$p.spv -o /tmp/passes/a_$p.spv || { echo "::warning::spirv-opt failed for pass $p"; SPLIT_OK=0; break; }
+            # second round: functions that only the removed branches called become unreachable once those branches are gone
+            spirv-opt $OPT /tmp/passes/a_$p.spv -o /tmp/passes/pass_$p.spv || { echo "::warning::spirv-opt (2nd round) failed for pass $p"; SPLIT_OK=0; break; }
+            spirv-val /tmp/passes/pass_$p.spv || { echo "::warning::spirv-val rejected pass $p"; SPLIT_OK=0; break; }
+            RAW=$(stat -c %s /tmp/passes/raw_$p.spv); SZ=$(stat -c %s /tmp/passes/pass_$p.spv)
+            echo "pass $p: $RAW -> $SZ bytes"
+            if [ "$SZ" -gt "$BIGGEST" ]; then BIGGEST=$SZ; fi
+          done
+
+          if [ "$SPLIT_OK" = "1" ]; then
+            # The split only helps if the biggest single pass is clearly smaller than the whole module.
+            LIMIT=$(( FULL * 85 / 100 ))
+            echo "biggest pass: $BIGGEST bytes (plain module $FULL, limit $LIMIT)"
+            if [ "$BIGGEST" -ge "$LIMIT" ]; then
+              echo "::warning::split did not shrink the biggest pass enough ($BIGGEST of $FULL bytes): shipping the plain single module"
+              SPLIT_OK=0
+            fi
+          fi
+          if [ "$SPLIT_OK" = "1" ]; then
+            if python3 tools/make_shader_bundle.py /tmp/aereality_core.bundle.spv /tmp/passes --expect "$(echo $PASSES | tr ' ' ',')"; then
+              cp /tmp/aereality_core.bundle.spv assets/shaders/aereality_core.spv
+              echo "SHIPPING THE SPLIT SHADER BUNDLE"
+            else
+              echo "::warning::bundle could not be built: shipping the plain single module"
+            fi
+          else
+            echo "::warning::SHIPPING THE PLAIN SINGLE MODULE (split failed, see above): the first boot compile is as big as before"
+          fi
+          ls -la assets/shaders/
+
+      - name: Fetch ONNX Runtime (headers + native lib for the NeuFlow runner)
+        env:
+          ORT_VERSION: '1.20.0'   # keep in sync with android/app/build.gradle
+        run: |
+          mkdir -p native/third_party/onnxruntime /tmp/ort
+          curl -fL --retry 3 -o /tmp/ort/ort.aar "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VERSION}/onnxruntime-android-${ORT_VERSION}.aar"
+          unzip -q -o /tmp/ort/ort.aar -d native/third_party/onnxruntime
+          ls native/third_party/onnxruntime
+          test -f native/third_party/onnxruntime/headers/onnxruntime_cxx_api.h || test -f native/third_party/onnxruntime/prefab/modules/onnxruntime/include/onnxruntime_cxx_api.h
+          test -f native/third_party/onnxruntime/jni/arm64-v8a/libonnxruntime.so || test -f native/third_party/onnxruntime/prefab/modules/onnxruntime/libs/android.arm64-v8a/libonnxruntime.so
+
+      - name: Check the NeuFlow model is present
+        run: |
+          ls -la assets/models/ || true
+          if ls assets/models/*.onnx >/dev/null 2>&1; then echo "model found"; else echo "::warning::No .onnx in assets/models/ - the build works but Motion S will say the optical-flow model is missing."; fi
+
+      - name: Clean Gradle cache
+        run: |
+          rm -rf android/.gradle
+          rm -rf android/app/build
+          rm -rf android/build
+          rm -rf ~/.gradle/caches/
+
+      - name: Ensure Android XML Themes Exist
+        run: |
+          mkdir -p android/app/src/main/res/values
+          mkdir -p android/app/src/main/res/values-night
+          mkdir -p android/app/src/main/res/drawable
+
+          echo '<?xml version="1.0" encoding="utf-8"?><resources><style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar"><item name="android:windowBackground">@drawable/launch_background</item></style><style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar"><item name="android:windowBackground">?android:colorBackground</item></style></resources>' > android/app/src/main/res/values/styles.xml
+
+          echo '<?xml version="1.0" encoding="utf-8"?><layer-list xmlns:android="http://schemas.android.com/apk/res/android"><item android:drawable="@android:color/black" /></layer-list>' > android/app/src/main/res/drawable/launch_background.xml
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Configure FFmpegKit native libraries (reads gpl/type from pubspec.yaml)
+        run: dart run ffmpeg_kit_extended_flutter:configure || echo "configure step not available in this plugin version, relying on build hooks"
+
+      - name: Generate App Launcher Icons
+        run: |
+          if [ -f "assets/icon/app_icon.png" ]; then
+            dart run flutter_launcher_icons
+          else
+            echo "No custom assets/icon/app_icon.png found. Generating fallback icon."
+            mkdir -p android/app/src/main/res/drawable
+            mkdir -p android/app/src/main/res/mipmap-hdpi
+            mkdir -p android/app/src/main/res/mipmap-mdpi
+            mkdir -p android/app/src/main/res/mipmap-xhdpi
+            mkdir -p android/app/src/main/res/mipmap-xxhdpi
+            mkdir -p android/app/src/main/res/mipmap-xxxhdpi
+            echo '<?xml version="1.0" encoding="utf-8"?><shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle"><solid android:color="#00E5FF" /></shape>' > android/app/src/main/res/drawable/ic_launcher.xml
+            cp android/app/src/main/res/drawable/ic_launcher.xml android/app/src/main/res/mipmap-hdpi/ic_launcher.xml
+            cp android/app/src/main/res/drawable/ic_launcher.xml android/app/src/main/res/mipmap-mdpi/ic_launcher.xml
+            cp android/app/src/main/res/drawable/ic_launcher.xml android/app/src/main/res/mipmap-xhdpi/ic_launcher.xml
+            cp android/app/src/main/res/drawable/ic_launcher.xml android/app/src/main/res/mipmap-xxhdpi/ic_launcher.xml
+            cp android/app/src/main/res/drawable/ic_launcher.xml android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.xml
+          fi
+
+      - name: Pre-build asset bundle to resolve FFmpeg build hooks
+        run: flutter build bundle
+
+      - name: Build release APK
+        run: flutter build apk --release --no-tree-shake-icons --dart-define=VM_SERVICE_MAX_HEAP_SIZE=4096 --android-skip-build-dependency-validation
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: aereality-release.apk
+          path: build/app/outputs/flutter-apk/app-release.apk
