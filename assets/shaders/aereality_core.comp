@@ -1344,6 +1344,7 @@ float glowExtractThreshold() {
         if (L.thinStreakIntensity > 0.01)    { t = min(t, 0.20); any_ = true; }
         if (L.halationRadius > 0.01 && L.halationStrength > 0.01) { t = min(t, clamp(L.halationThreshold, 0.25, 0.95)); any_ = true; }
         if (L.copiedProMist > 0.01 || L.bslaBloomHaze > 0.01 || L.bslFogScatter > 0.01) { t = min(t, 0.40); any_ = true; }
+        if (L.edgeHaloRadius > 0.01) { t = min(t, 0.18); any_ = true; }
         if (fx[i].f[28] > 0.01) { t = min(t, clamp(fx[i].f[29] * 0.6, 0.05, 0.95)); any_ = true; }   // batch 19: Pro Mist v2 sets its own extraction threshold (its field was starved at the shared 0.60)
     }
     return any_ ? clamp(t, 0.05, 0.95) : 0.60;
@@ -1413,7 +1414,7 @@ float gfBinom(int k, int n) {
     return (a == 0) ? 6.0 : ((a == 1) ? 4.0 : 1.0);
 }
 
-// Virtual wider levels: binomial gather from the tiny 1/32 level (cache-hot). Spacing in level-4 texels.
+// Virtual wider levels: cubic binomial gather from the tiny 1/32 level (cache-hot). Spacing in level-4 texels.
 vec3 gfWideTaps(vec2 uv, int w4, int h4, float spacing, int n) {
     vec2 st = vec2(spacing) / vec2(float(w4), float(h4));
     vec3 acc = vec3(0.0);
@@ -1421,7 +1422,7 @@ vec3 gfWideTaps(vec2 uv, int w4, int h4, float spacing, int n) {
     for (int j = -n; j <= n; j++) {
         for (int i = -n; i <= n; i++) {
             float wgt = gfBinom(i, n) * gfBinom(j, n);
-            acc += sampleBloom(4, uv + vec2(float(i), float(j)) * st, w4, h4).rgb * wgt;
+            acc += sampleBloomSmooth(4, uv + vec2(float(i), float(j)) * st, w4, h4).rgb * wgt;
             ws += wgt;
         }
     }
@@ -1560,8 +1561,8 @@ void executeBloomDownsample(int passIdx, ivec2 coord, int width, int height, flo
 // PASS 4, 5, 9: tent upsample (4: L2->L1, 5: L1->L0, 9: L4->L3)
 void executeBloomUpsample(int passIdx, ivec2 coord, int w, int h, float radius) {
     int srcLevel = (passIdx == 4) ? 2 : ((passIdx == 5) ? 1 : 4);
-    int srcW = w / 2;
-    int srcH = h / 2;
+    int srcW = max(w / 2, 1);
+    int srcH = max(h / 2, 1);
     vec2 uv = (vec2(coord) + 0.5) / vec2(w, h);
     vec2 texel = (1.0 / vec2(srcW, srcH)) * max(radius, 0.6);
 
@@ -1620,6 +1621,23 @@ vec3 colorizeGlow(vec3 g, vec3 ambient, float amount) {
     hue = saturateColor(hue, 1.5);
     hue /= max(luma(hue), 1e-4);
     return mix(g, hue * lg, clamp(whiteness * amount, 0.0, 1.0));
+}
+
+// AE-style soft core roll-off: keeps exact source highlight hue at low/mid levels, gently rolls intense cores
+// toward neutral highlight white, and softens extreme spikes so tonemapping never crushes underlying channels.
+vec3 aeGlowCore(vec3 g, float hotStrength) {
+    g = max(g, vec3(0.0));
+    float lg = luma(g);
+    if (lg < 1e-5) return vec3(0.0);
+    float mx = max(g.r, max(g.g, g.b));
+    float mn = min(g.r, min(g.g, g.b));
+    float chroma = (mx - mn) / max(mx, 1e-5);
+    float hot = 1.0 - 1.0 / (1.0 + lg * hotStrength + mx * 0.20 * hotStrength);
+    vec3 coreWhite = vec3(lg) * mix(vec3(1.0), vec3(1.00, 0.985, 0.96), 0.25);
+    vec3 res = mix(g, coreWhite, clamp(hot * (0.55 + 0.25 * chroma), 0.0, 0.78));
+    float k = max(luma(res), 1e-5);
+    float comp = k / (1.0 + k * 0.14);
+    return res * (comp / k);
 }
 
 // Flare beam profile along the streak. at = 0 at the source, 1 at the end of the reach.
@@ -1861,17 +1879,17 @@ vec3 flareBeam(int li, vec2 uv, int width, int height, vec3 ambientCol, vec3 amb
     vec3 st = bodyV + hazeV;
     float lst = luma(st);
     if (lst > 1e-5) {
-        // COLOUR RESPECT (flareSceneTint): low = transparent haze, a pale white-ish veil with only a whisper of the
-        // source hue; high = a solid flare coloured by the video underneath (nearby scene colour).
+        // COLOUR RESPECT (flareSceneTint): low = transparent white-ish veil, high = pure source highlight flare colour (no 16-tap ghost cutout).
         float rc = clamp(L.flareSceneTint, 0.0, 1.0);
-        vec3 ah = clamp(ambientNear / max(luma(ambientNear), 1e-4), vec3(0.30), vec3(3.0));
-        ah = saturateColor(ah, 1.35);
+        vec3 pyHue = sampleBloomSmooth(3, uv, max(width >> 4, 1), max(height >> 4, 1)).rgb;
+        float lp = max(luma(pyHue), 1e-4);
+        vec3 ah = mix(st / max(lst, 1e-4), clamp(pyHue / lp, vec3(0.30), vec3(3.0)), 0.30);
         ah /= max(luma(ah), 1e-4);
-        vec3 sceneC = mix(colorizeGlow(st, ambientCol, 1.0), ah * lst, 0.70);
+        vec3 sceneC = mix(st, ah * lst, 0.70);
         vec3 hazeC = mix(vec3(lst), st, 0.15) * vec3(1.03, 1.00, 0.96);
         float kc = smoothstep(0.0, 1.0, rc);
         st = mix(hazeC, sceneC, kc);
-        st = saturateColor(st, mix(0.85, 1.20, kc));
+        st = saturateColor(st, mix(0.85, 1.12, kc));
         st *= mix(0.45, 1.0, smoothstep(0.0, 0.80, rc));               // haze is see-through, coloured flares are solid
     }
     // the razor-thin white core goes on top of the coloured streak (it never takes the scene colour)
@@ -1919,12 +1937,8 @@ void executeFlareHalf(ivec2 hc, int hw, int hh) {
     int fullW = max(u_srcW, 1);
     int fullH = max(u_srcH, 1);
     vec2 uv = (vec2(hc) + 0.5) / vec2(hw, hh);
-    ivec2 fc = clamp(hc * 2 + ivec2(1), ivec2(0), ivec2(fullW - 1, fullH - 1));
-    float maxDim = float(max(fullW, fullH));
-    vec3 ambientCol = sampleAmbientColor(fc, fullW, fullH, 0.045 * maxDim);
-    vec3 ambientNear = sampleAmbientColor(fc, fullW, fullH, 0.012 * maxDim);
     vec3 glowTint = tintFor(layers[li].edgeGlowTint);
-    vec3 st = clamp(flareBeam(li, uv, fullW, fullH, ambientCol, ambientNear, glowTint), vec3(0.0), vec3(60000.0));
+    vec3 st = clamp(flareBeam(li, uv, fullW, fullH, vec3(0.5), vec3(0.5), glowTint), vec3(0.0), vec3(60000.0));
     if (any(isnan(st))) st = vec3(0.0);
     int idx = hc.y * hw + hc.x;
     flare_half[idx * 2] = packHalf2x16(st.rg);
@@ -1962,23 +1976,8 @@ void executeFinalComposite(ivec2 coord, int width, int height) {
 
     float exMin = glowExtractThreshold();
     int totalLayers = int(clamp(u_layerCount, 1.0, 10.0));
-
-    // Scene colour context shared by every glow / flare (only paid for when one is active)
-    bool anyGlow = false;
-    for (int i = 0; i < totalLayers; i++) {
-        LayerData Lg = layers[i];
-        if (Lg.isEnabled < 0.5) continue;
-        if (Lg.deepGlowIntensity > 0.01 || Lg.kawaseGlowIntensity > 0.01 || Lg.diffuseSpGlowIntensity > 0.01 ||
-            Lg.shaderlyGlowIntensity > 0.01 || Lg.copiedEdgeRays > 0.01 || Lg.sapphireGlowWidth > 0.01 ||
-            Lg.edgeHaloRadius > 0.01 || Lg.thinStreakIntensity > 0.01) { anyGlow = true; }
-    }
-    float maxDim = float(max(width, height));
     vec3 ambientCol = vec3(0.5);
     vec3 ambientNear = vec3(0.5);
-    if (anyGlow) {
-        ambientCol  = sampleAmbientColor(coord, width, height, 0.045 * maxDim);
-        ambientNear = sampleAmbientColor(coord, width, height, 0.012 * maxDim);
-    }
 
     for (int i = 0; i < totalLayers; i++) {
         LayerData L = layers[i];
@@ -2020,113 +2019,95 @@ void executeFinalComposite(ivec2 coord, int width, int height) {
 
         linearBase = fxMix(fxPreLw, linearBase, fx[i].f[14], 0.0);
         vec3 fxPreDg = linearBase;
-        // ---- 1. Deep Glow: inverse-square falloff, ONE continuous field (v2.7) ----
-        // Equal energy per pyramid octave = 1/d^2 tail. Radius = how far the tail reaches (level 1.8 .. a virtual level 6.6,
-        // roughly 1% .. 15% of the frame height). Raising it ADDS tail, the core is never dimmed. Only the clean levels are
-        // read, so there are no stacked copies and no ring.
+        // ---- 1. Deep Glow: inverse-square falloff, ONE continuous field (AE source-highlight style) ----
         if (L.deepGlowIntensity > 0.01) {
             float r = clamp(L.deepGlowRadius, 0.0, 1.0);
             float Rg = mix(1.8, 6.6, r);
-            vec3 g = glowFieldDeep(uv, width, height, Rg, L.deepGlowThreshold, exMin) * 0.70;   // batch 2B: inverse-square field, no contour rings
-            g = colorizeGlow(g, ambientCol, 0.85);
-            g = saturateColor(g, 1.15) * mix(vec3(1.0), glowTint, 0.80);
-            // Deep Glow signature: a hot core. Where the field is strong the light burns towards white, the outer
-            // falloff keeps the scene colour.
-            float hotAmt = smoothstep(0.30, 1.10, luma(g) * (1.25 - 0.6 * r) * 1.1);
-            g = mix(g, vec3(luma(g)) * vec3(1.00, 0.96, 0.90) * 1.20, hotAmt * 0.35);
-            g *= (1.0 - lineEdge * 0.15);
-            // bright pixels (skin highlights) receive less added light so their colour variation survives
-            float dgRecv = mix(0.40, 1.0, 1.0 - smoothstep(0.50, 1.10, luma(linearBase)));
-            linearBase += g * (L.deepGlowIntensity * 1.9) * dgRecv * op;
+            vec3 g = glowFieldDeep(uv, width, height, Rg, L.deepGlowThreshold, exMin) * 0.70;
+            g *= mix(vec3(1.0), glowTint, 0.80);
+            vec3 dg = aeGlowCore(g * (L.deepGlowIntensity * 1.75), mix(0.85, 0.45, r));
+            float dgRecv = mix(0.78, 1.0, 1.0 - smoothstep(0.65, 1.45, luma(linearBase)));
+            linearBase += dg * dgRecv * op;
         }
 
         linearBase = fxMix(fxPreDg, linearBase, fx[i].f[8], fx[i].f[18]);
         vec3 fxPreKw = linearBase;
-        // ---- 2. Kawase glow: softer / shorter reach version of the same clean field ----
+        // ---- 2. Kawase glow: softer / shorter reach version of the same clean source-highlight field ----
         if (L.kawaseGlowIntensity > 0.01) {
             float r = clamp(L.kawaseGlowRadius, 0.0, 1.0);
             vec3 g = glowField(uv, width, height, mix(1.8, 4.8, r), L.deepGlowThreshold, exMin) * 0.70;
-            g = colorizeGlow(g, ambientCol, 0.80);
-            linearBase += g * glowTint * (L.kawaseGlowIntensity * 1.6) * op;
+            g *= glowTint;
+            vec3 kw = aeGlowCore(g * (L.kawaseGlowIntensity * 1.55), 0.55);
+            linearBase += kw * op;
         }
 
         linearBase = fxMix(fxPreKw, linearBase, fx[i].f[9], 0.0);
-        // ---- 3. Diffuse SP: light-source simulation + prismatic dispersion bloom ----
-        // Finds the dominant light (sun / brightest source), then every pixel gathers the highlight
-        // field ALONG THE RAY towards that light, so the light visibly travels onto the subject
-        // instead of just blooming in place. The R/G/B gathers use radially scaled offsets about the
-        // light (R furthest, B least) = prismatic screen-space dispersion with radial chromatic
-        // aberration that grows with distance from the source. Strength falls off with distance to
-        // the light, and pixels that are already bright receive less.
+        // ---- 3. Diffuse SP: light-source simulation + smooth prismatic dispersion bloom ----
         if (L.diffuseSpGlowIntensity > 0.01) {
             float r = clamp(L.diffuseSpGlowRadius, 0.0, 1.0);
             float aspect = float(width) / float(height);
             vec2 toL = (gLightUV - uv) * vec2(aspect, 1.0);
             float dL = length(toL);
-            vec2 dirUv = (toL / max(dL, 1e-4)) * vec2(1.0 / aspect, 1.0);   // unit direction, in uv space
-            float dispAmt = (0.006 + r * 0.040) * (0.35 + dL);               // dispersion grows with distance
-            float reachLen = dL * (0.45 + 0.55 * r);                          // how far along the ray we gather
-            int mw = max(width / 8, 1); int mh = max(height / 8, 1);
-            int ww = max(width / 16, 1); int wh = max(height / 16, 1);
-            float jit = hashInt12(coord * 7 + ivec2(3, 29));
-            const int DN = 6;
+            vec2 dirUv = (toL / max(dL, 1e-4)) * vec2(1.0 / aspect, 1.0);
+            float dispAmt = (0.006 + r * 0.036) * (0.35 + dL);
+            float reachLen = dL * (0.45 + 0.55 * r);
+            int w2 = max(width >> 3, 1);  int h2 = max(height >> 3, 1);
+            int w3 = max(width >> 4, 1);  int h3 = max(height >> 4, 1);
+            int w4 = max(width >> 5, 1);  int h4 = max(height >> 5, 1);
+            float jit = fract(52.9829189 * fract(dot(vec2(coord), vec2(0.06711056, 0.00583715))));
+            const int DN = 8;
             vec3 prism = vec3(0.0);
             float wsum = 0.0;
             for (int k = 0; k < DN; k++) {
-                float t = (float(k) + jit) / float(DN);                       // 0..1 along the ray
-                float wk = exp(-t * 1.8);
+                float t = clamp((float(k) + 0.3 + 0.4 * jit) / float(DN), 0.0, 1.0);
+                float wk = exp(-t * 1.65);
                 vec2 base = uv + dirUv * reachLen * t;
-                int lv = (t < 0.5) ? 2 : 3;   // v2.7: levels 2 / 3 (level 1 carries a raw copy of the highlights)
-                int lw_ = (lv == 2) ? mw : ww;
-                int lh_ = (lv == 2) ? mh : wh;
-                float sR = sampleBloom(lv, base + dirUv * dispAmt * 1.00, lw_, lh_).r;
-                float sG = sampleBloom(lv, base + dirUv * dispAmt * 0.60, lw_, lh_).g;
-                float sB = sampleBloom(lv, base + dirUv * dispAmt * 0.22, lw_, lh_).b;
+                int lv = (t < 0.35) ? 2 : ((t < 0.72) ? 3 : 4);
+                int lw_ = (lv == 2) ? w2 : ((lv == 3) ? w3 : w4);
+                int lh_ = (lv == 2) ? h2 : ((lv == 3) ? h3 : h4);
+                float sR = sampleBloomSmooth(lv, base + dirUv * dispAmt * 1.00, lw_, lh_).r;
+                float sG = sampleBloomSmooth(lv, base + dirUv * dispAmt * 0.58, lw_, lh_).g;
+                float sB = sampleBloomSmooth(lv, base + dirUv * dispAmt * 0.20, lw_, lh_).b;
                 prism += vec3(sR, sG, sB) * wk;
                 wsum += wk;
             }
             prism /= max(wsum, 1e-3);
-            vec3 core = glowField(uv, width, height, 2.4, 0.0, 1.0) * 0.55 * vec3(1.06, 1.00, 0.92);
-            vec3 g = prism * 1.15 + core * 0.30;
+            vec3 core = glowField(uv, width, height, 2.6, 0.0, 1.0) * 0.55;
+            vec3 g = prism * 1.10 + core * 0.32;
             g = gateGlow(g, L.diffuseSpGlowThreshold, exMin);
-            g = colorizeGlow(g, ambientCol, 0.55);
-            g *= mix(vec3(1.0), gLightCol, 0.35);                              // inherit the light's own colour
-            float prox = 1.0 / (1.0 + dL * dL * mix(14.0, 3.0, r));            // closer to the light = stronger
-            float receiveD = 1.0 - smoothstep(0.55, 1.15, luma(linearBase));    // already-bright pixels receive less
-            float gain = mix(0.30, 1.0, prox) * mix(0.55, 1.0, gLightStrength);
-            linearBase += g * (L.diffuseSpGlowIntensity * 1.5) * gain * receiveD * (1.0 - lineEdge * 0.25) * op;
+            g *= mix(vec3(1.0), gLightCol, 0.20);
+            vec3 disp = aeGlowCore(g * (L.diffuseSpGlowIntensity * 1.45), 0.55);
+            float prox = 1.0 / (1.0 + dL * dL * mix(14.0, 3.0, r));
+            float receiveD = mix(0.70, 1.0, 1.0 - smoothstep(0.70, 1.45, luma(linearBase)));
+            float gain = mix(0.35, 1.0, prox) * mix(0.60, 1.0, gLightStrength);
+            linearBase += disp * gain * receiveD * op;
         }
 
-        // ---- 4a. Sapphire edge glow: glow that comes FROM the detected edges ----
-        // v2.7: the glow field is the blurred edge mask of the CLEAN levels (2..4, inverse-square mix, reach = Width), read
-        // with a saturating curve. The old version read the raw half-res mask for small widths, which IS the line art
-        // (a 45% copy of it), and cut it with a hard smoothstep, so it looked like the lines themselves glowing. Edges
-        // whose lit side is dark do not glow. The line art pixels stay masked out.
+        // ---- 4a. Sapphire edge glow: smooth luminous edge bloom ----
         {
             float sapInt = 0.0;
             if (L.copiedEdgeRays > 0.01) sapInt = L.copiedEdgeRays;
             else if (L.sapphireGlowWidth > 0.01) sapInt = 0.8;
             if (sapInt > 0.01) {
-                float widthN = clamp(L.sapphireGlowWidth * 0.5, 0.0, 1.0);          // 0..1 (slider is 0..2)
+                float widthN = clamp(L.sapphireGlowWidth * 0.5, 0.0, 1.0);
                 float sens = clamp(L.sapphireGlowThreshold, 0.1, 0.99);
                 float lo = sens * 0.30;
-                float crisp = smoothstep(lo, lo + 0.18, lineEdge);                   // = the line art / contour itself
+                float crisp = smoothstep(lo, lo + 0.18, lineEdge);
                 int ss = max(3, edgeStep * 3);
                 vec3 n0 = compAt(coord + ivec2( ss, 0), width, height);
                 vec3 n1 = compAt(coord + ivec2(-ss, 0), width, height);
                 vec3 n2 = compAt(coord + ivec2(0,  ss), width, height);
                 vec3 n3 = compAt(coord + ivec2(0, -ss), width, height);
-                vec3 lit = n0;
-                if (luma(n1) > luma(lit)) lit = n1;
-                if (luma(n2) > luma(lit)) lit = n2;
-                if (luma(n3) > luma(lit)) lit = n3;
-                float ll = max(luma(lit), 1e-4);
-                vec3 hueL = saturateColor(clamp(lit / ll, vec3(0.05), vec3(4.0)), 1.45);
-                hueL /= max(luma(hueL), 1e-4);
-                float lvl = clamp(ll * 1.5 + 0.25, 0.30, 1.60);
-                vec3 edgeCol = hueL * lvl + ambientNear * 0.15;
+                float w0 = luma(n0) + 0.04;
+                float w1 = luma(n1) + 0.04;
+                float w2 = luma(n2) + 0.04;
+                float w3 = luma(n3) + 0.04;
+                vec3 lit = (n0 * w0 + n1 * w1 + n2 * w2 + n3 * w3) / (w0 + w1 + w2 + w3);
+                vec3 smoothCol = mix(lit, mix(midGlow, wideGlow, 0.5) * 1.35 + lit * 0.35, 0.45);
+                float ll = max(luma(smoothCol), 1e-4);
+                float litGate = smoothstep(0.05, 0.35, luma(lit));
+                vec3 edgeCol = smoothCol * clamp((ll * 1.4 + 0.22) / ll, 0.5, 2.2);
                 edgeCol = mix(edgeCol, edgeCol * glowTint + glowTint * 0.10 * luma(edgeCol), step(0.5, L.edgeGlowTint) * 0.65);
-                float litGate = smoothstep(0.06, 0.40, ll);                          // edges on the dark side stay dark
                 int e2w = max(width >> 3, 1);  int e2h = max(height >> 3, 1);
                 int e3w = max(width >> 4, 1);  int e3h = max(height >> 4, 1);
                 int e4w = max(width >> 5, 1);  int e4h = max(height >> 5, 1);
@@ -2134,51 +2115,37 @@ void executeFinalComposite(ivec2 coord, int width, int height) {
                 float ec2 = 1.0 / (1.0 + exp2(4.0 * (2.0 - eR)));
                 float ek3 = (1.0 / (1.0 + exp2(4.0 * (3.0 - eR)))) / ec2;
                 float ek4 = (1.0 / (1.0 + exp2(4.0 * (4.0 - eR)))) / ec2;
-                // edge density of a thin line falls as 1/blur size, so wider levels are scaled back up (x2, x4)
                 float eF = sampleBloomSmooth(2, uv, e2w, e2h).a;
                 if (ek3 > 0.004) eF += sampleBloomSmooth(3, uv, e3w, e3h).a * ek3 * 2.0;
                 if (ek4 > 0.004) eF += sampleBloomSmooth(4, uv, e4w, e4h).a * ek4 * 4.0;
-                float eBlur = 1.0 - exp(-eF * 3.0);
-                float offLine = 1.0 - crisp * 0.92;                                  // never brighten the line art itself
-                float field = eBlur * offLine * litGate * (1.0 + widthN * 0.6);
-                linearBase += edgeCol * field * sapInt * 0.85 * op;
+                float eBlur = 1.0 - exp(-eF * 2.8);
+                float offLine = 1.0 - crisp * 0.15;
+                float field = eBlur * offLine * litGate * (1.0 + widthN * 0.55);
+                linearBase += aeGlowCore(edgeCol * field * sapInt * 0.85, 0.60) * op;
             }
         }
 
-        // ---- 4b. Edge Halo: a wide, soft AURA that spills OUTWARD from silhouettes ----
-        // Opposite of Sapphire: no contour at all (it is masked off the line itself), very wide, built
-        // from the coarse edge mask, tinted by the surrounding ambient light, and it prefers the darker
-        // side of an edge so it reads as light bleeding out into the background.
+        // ---- 4b. Edge Halo: wide, silky aura from multi-scale cubic edge pyramid & source highlights ----
         if (L.edgeHaloRadius > 0.01) {
             float hs = clamp(L.edgeHaloRadius / 1.5, 0.0, 1.0);
-            // The raw edge mask is speckly (it is a Sobel of a noisy / 8-bit source), and the old
-            // 1 - exp(-k*mask) curve amplified every tiny speckle into grain. Now: gather the mask
-            // with a fixed 16-tap gaussian spiral from the 1/8-res level (bilinear = smooth), then
-            // gate out the low-level noise floor before shaping the aura.
-            int hw = max(width / 8, 1);
-            int hh = max(height / 8, 1);
-            float spread = mix(1.6, 5.0, hs);
-            float eAcc = 0.0;
-            float eWt = 0.0;
-            for (int hk = 0; hk < 16; hk++) {
-                float hfr = (float(hk) + 0.5) / 16.0;
-                float hr = sqrt(hfr) * spread;
-                float ha = float(hk) * 2.39996323;
-                vec2 hoff = vec2(cos(ha), sin(ha)) * hr / vec2(float(hw), float(hh));
-                float hwgt = exp(-hfr * 1.4);
-                eAcc += sampleBloom(2, uv + hoff, hw, hh).a * hwgt;
-                eWt += hwgt;
-            }
-            float eWide = eAcc / eWt;
-            float eH = smoothstep(0.025, 0.50, eWide);
+            int e2w = max(width >> 3, 1);  int e2h = max(height >> 3, 1);
+            int e3w = max(width >> 4, 1);  int e3h = max(height >> 4, 1);
+            int e4w = max(width >> 5, 1);  int e4h = max(height >> 5, 1);
+            vec4 h2 = sampleBloomSmooth(2, uv, e2w, e2h);
+            vec4 h3 = sampleBloomSmooth(3, uv, e3w, e3h);
+            vec4 h4 = sampleBloomSmooth(4, uv, e4w, e4h);
+            vec3 hWideRgb = gfWideTaps(uv, e4w, e4h, mix(1.4, 2.2, hs), 2);
+            float eWide = mix(h2.a * 0.30 + h3.a * 0.90 + h4.a * 1.40,
+                              h3.a * 0.65 + h4.a * 1.90, hs);
+            float eH = smoothstep(0.025, 0.48, eWide);
             eH = eH * eH * (3.0 - 2.0 * eH);
-            float la = luma(ambientCol);
-            float lp = luma(wideGlow) * 0.5 + luma(linearBase) * 0.5;
-            float outward = smoothstep(-0.2, 0.60, (la - lp) / (la + 0.05));
-            float sideGate = mix(0.45, 1.0, outward);
-            vec3 haloCol = saturateColor(ambientCol * 1.15 + wideGlow * 1.4 + midGlow * 0.4, 1.25);
+            float la = luma(h3.rgb * 0.6 + hWideRgb * 0.8);
+            float lp = luma(wideGlow) * 0.4 + luma(linearBase) * 0.6;
+            float outward = smoothstep(-0.25, 0.55, (la - lp) / (la + 0.06));
+            float sideGate = mix(0.55, 1.0, outward);
+            vec3 haloCol = midGlow * 0.35 + wideGlow * 0.90 + h3.rgb * 0.65 + hWideRgb * 0.55;
             haloCol *= mix(vec3(1.0), glowTint, 0.70);
-            linearBase += haloCol * eH * sideGate * L.edgeHaloRadius * 0.60 * (1.0 - lineEdge * 0.30) * op;
+            linearBase += aeGlowCore(haloCol * eH * sideGate * L.edgeHaloRadius * 0.72, 0.55) * op;
         }
 
         // ---- 5. Anamorphic flare v4 ----
@@ -2208,7 +2175,7 @@ void executeFinalComposite(ivec2 coord, int width, int height) {
             vec3 veil = vec3(1.0) - exp(-mist * (L.copiedProMist * 1.1));
             vec3 cb = clamp(linearBase, 0.0, 1.0);
             vec3 screened = cb + veil * 0.55 - cb * veil * 0.55 + max(linearBase - 1.0, vec3(0.0));
-            linearBase = mix(linearBase, screened, op * (1.0 - lineEdge * 0.65));
+            linearBase = mix(linearBase, screened, op * (1.0 - lineEdge * 0.10));
             float l0 = luma(linearBase);
             linearBase = mix(linearBase, vec3(l0) + (linearBase - vec3(l0)) * 0.97, clamp(L.copiedProMist * 0.5, 0.0, 0.5));
         }
@@ -2232,7 +2199,7 @@ void executeFinalComposite(ivec2 coord, int width, int height) {
             // fringe sits outside the highlight: bright pixels receive little, dark neighbours receive the most
             float halRecv = 1.0 - smoothstep(0.50, 1.00, luma(linearBase));
             float hl = L.halationStrength * 1.4;
-            linearBase += halRGB * hl * mix(0.10, 1.0, halRecv) * (1.0 - lineEdge * 0.6) * op;
+            linearBase += halRGB * hl * mix(0.10, 1.0, halRecv) * (1.0 - lineEdge * 0.15) * op;
         }
 
         linearBase = fxMix(fxPreHal, linearBase, fx[i].f[11], fx[i].f[16]);
@@ -2272,29 +2239,23 @@ void executeFinalComposite(ivec2 coord, int width, int height) {
         }
     }
 
-    // ---- Shaderly Glow: OVERALL glow (AE "Glow" effect) ----
-    // Whole-frame, threshold-driven, always has a strong wide component and is SCREEN-blended (like AE's
-    // Glow), so it lifts and softens the entire image rather than adding hot spots like Deep Glow.
+    // ---- Shaderly Glow: OVERALL glow (AE "Glow" effect, source highlight colours only) ----
     for (int i = 0; i < totalLayers; i++) {
         LayerData L = layers[i];
         if (L.isEnabled < 0.5 || L.shaderlyGlowIntensity <= 0.01) continue;
         float r = clamp(L.shaderlyGlowRadius, 0.0, 1.0);
-        // v2.7: clean continuous field. Radius = reach (level 1.8 .. 6.0), Threshold = per-level source gate, colour comes from
-        // the media (colorizeGlow below). The old radius slider only re-weighted three fixed levels, one of which was the raw copy.
         float Rs = mix(1.8, 6.0, r);
         vec3 g = glowField(uv, width, height, Rs, L.shaderlyGlowThreshold, exMin) * 0.55;
-        g = colorizeGlow(g, ambientCol, 0.90);
-        g = saturateColor(g, 1.30);
         if (L.shaderlyGlowTint > 0.01) {
             vec3 tint = srgbToLinear(hueToRGB(fract(L.shaderlyGlowTint)));
-            g = mix(g, tint * luma(g) * 2.2, 0.55);
+            g = mix(g, tint * luma(g) * 1.45, 0.55);
         }
-        // exposure-style shoulder, then Screen against the image (never clips highlights)
-        vec3 gl = vec3(1.0) - exp(-g * (L.shaderlyGlowIntensity * 2.4));
+        g = aeGlowCore(g * (L.shaderlyGlowIntensity * 2.2), 0.55);
+        vec3 gl = vec3(1.0) - exp(-g);
         vec3 cb = clamp(linearBase, 0.0, 1.0);
         vec3 screened = cb + gl - cb * gl + max(linearBase - 1.0, vec3(0.0));
         vec3 fxPreSg = linearBase;
-        linearBase = mix(linearBase, screened, clamp(L.opacity, 0.0, 1.0) * (1.0 - lineEdge * 0.30));
+        linearBase = mix(linearBase, screened, clamp(L.opacity, 0.0, 1.0));
         linearBase = fxMix(fxPreSg, linearBase, fx[i].f[10], fx[i].f[17]);
     }
 
@@ -4013,10 +3974,20 @@ float moIGN(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.
 // display-referred luma of a packed pixel
 float moLuma8(uint v) { return dot(moRgb(v), vec3(0.2126, 0.7152, 0.0722)); }
 
-// luma of a small block around c: 4 taps on the diagonals at +-r (r = 1 gives the 2 x 2 average around a pixel corner)
+// luma of a smoothed 3x3 neighborhood around c (tent weights 4, 2, 1 / 16) so flow snapping stays smooth across texture noise
 float moBlockLuma(vec2 c, float r, int slot, int w, int h) {
-    return 0.25 * (moLuma8(moLoadU(slot, ivec2(floor(c + vec2(r, r))), w, h)) + moLuma8(moLoadU(slot, ivec2(floor(c + vec2(-r, r))), w, h))
-                 + moLuma8(moLoadU(slot, ivec2(floor(c + vec2(r, -r))), w, h)) + moLuma8(moLoadU(slot, ivec2(floor(c + vec2(-r, -r))), w, h)));
+    ivec2 ic = ivec2(round(c));
+    int ir = int(max(round(r), 1.0));
+    float l00 = moLuma8(moLoadU(slot, ic + ivec2(-ir, -ir), w, h));
+    float l10 = moLuma8(moLoadU(slot, ic + ivec2(  0, -ir), w, h));
+    float l20 = moLuma8(moLoadU(slot, ic + ivec2( ir, -ir), w, h));
+    float l01 = moLuma8(moLoadU(slot, ic + ivec2(-ir,   0), w, h));
+    float l11 = moLuma8(moLoadU(slot, ic,                   w, h));
+    float l21 = moLuma8(moLoadU(slot, ic + ivec2( ir,   0), w, h));
+    float l02 = moLuma8(moLoadU(slot, ic + ivec2(-ir,  ir), w, h));
+    float l12 = moLuma8(moLoadU(slot, ic + ivec2(  0,  ir), w, h));
+    float l22 = moLuma8(moLoadU(slot, ic + ivec2( ir,  ir), w, h));
+    return (l11 * 4.0 + (l10 + l01 + l21 + l12) * 2.0 + (l00 + l20 + l02 + l22)) * (1.0 / 16.0);
 }
 
 // one texel of the NeuFlow field (UV velocity)
@@ -4034,7 +4005,7 @@ void executeMotionFlowSnap(ivec2 cell, int vw, int vh, int w, int h) {
     int fh = int(MOS(MO_FLOW_H) + 0.5);
     vec2 frame = vec2(float(w), float(h));
     vec2 pc = min((vec2(cell) + 0.5) * MO_VEL_CELL, frame - vec2(1.0));
-    float guide = moBlockLuma(pc, 1.0, cur, w, h);
+    float guide = moBlockLuma(pc, 1.5, cur, w, h);
     if (fw < 2 || fh < 2) {
         mo_vel[cell.y * vw + cell.x] = vec4(0.0, 0.0, guide, 0.0);
         return;
@@ -4044,28 +4015,55 @@ void executeMotionFlowSnap(ivec2 cell, int vw, int vh, int w, int h) {
     ivec2 i0 = ivec2(floor(g));
     vec2 t = g - vec2(i0);
     float snap = clamp(MOS(MO_SNAP), 0.0, 1.0);
+
+    // Spatial Gaussian reference suppresses isolated NeuFlow outlier spikes in flat/low-texture regions
+    vec2 vRef = vec2(0.0);
+    float wsRef = 0.0;
+    for (int j = -1; j <= 2; j++) {
+        for (int i = -1; i <= 2; i++) {
+            vec2 dd = vec2(float(i), float(j)) - t;
+            float wsp = exp(-dot(dd, dd) * 0.65);
+            vRef += moFlowTexel(i0 + ivec2(i, j), fw, fh) * wsp;
+            wsRef += wsp;
+        }
+    }
+    vRef /= max(wsRef, 1e-6);
+    float cohScale = max(length(vRef) * 0.70 + 0.010, 0.010);
+
     vec2 v;
     if (snap < 0.01) {
-        vec2 a = moFlowTexel(i0, fw, fh);
-        vec2 b = moFlowTexel(i0 + ivec2(1, 0), fw, fh);
-        vec2 c = moFlowTexel(i0 + ivec2(0, 1), fw, fh);
-        vec2 d = moFlowTexel(i0 + ivec2(1, 1), fw, fh);
-        v = mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+        vec2 acc = vec2(0.0);
+        float ws = 0.0;
+        for (int j = -1; j <= 2; j++) {
+            for (int i = -1; i <= 2; i++) {
+                vec2 vf = moFlowTexel(i0 + ivec2(i, j), fw, fh);
+                vec2 dd = vec2(float(i), float(j)) - t;
+                float wsp = exp(-dot(dd, dd) * 0.65);
+                float dev = length(vf - vRef) / cohScale;
+                float wt = wsp / (1.0 + dev * dev * 0.5);
+                acc += vf * wt;
+                ws += wt;
+            }
+        }
+        v = acc / max(ws, 1e-6);
     } else {
-        float kR = snap * snap * 900.0;                              // range sharpness: snap 1 -> a luma step of 0.1 keeps ~0.1 % of the weight
-        vec2 texel = frame / fwh;                                    // one flow texel in full-resolution pixels
-        float r = clamp(0.35 * min(texel.x, texel.y), 0.75, 3.0);    // guide block radius around a texel centre
+        float kR = snap * snap * 22.0;                               // smooth edge snap (avoids hard jigsaw tearing on gradients)
+        vec2 texel = frame / fwh;
+        float r = clamp(0.40 * min(texel.x, texel.y), 1.0, 3.5);
         vec2 acc = vec2(0.0);
         float ws = 0.0;
         for (int j = -1; j <= 2; j++) {
             for (int i = -1; i <= 2; i++) {
                 ivec2 tc = i0 + ivec2(i, j);
-                vec2 dd = vec2(float(i), float(j)) - t;              // texel offset from the cell centre, in texels
-                float wsp = exp(-dot(dd, dd));                       // spatial Gaussian, sigma^2 = 0.5 texel^2
-                vec2 pos = clamp((vec2(tc) + 0.5) / fwh * frame, vec2(0.0), frame - vec2(1.0));   // texel centre in full-resolution pixels
+                vec2 vf = moFlowTexel(tc, fw, fh);
+                vec2 dd = vec2(float(i), float(j)) - t;
+                float wsp = exp(-dot(dd, dd) * 0.75);
+                vec2 pos = clamp((vec2(tc) + 0.5) / fwh * frame, vec2(0.0), frame - vec2(1.0));
                 float dl = guide - moBlockLuma(pos, r, cur, w, h);
-                float wt = wsp * (exp(-kR * dl * dl) + 0.002);       // + 0.002: an edge with no similar texel nearby falls back to the spatial blend, never to 0 / 0
-                acc += moFlowTexel(tc, fw, fh) * wt;
+                float dev = length(vf - vRef) / cohScale;
+                float wCoh = 1.0 / (1.0 + dev * dev * 0.35);
+                float wt = wsp * wCoh * (exp(-kR * dl * dl) + 0.025);
+                acc += vf * wt;
                 ws += wt;
             }
         }
@@ -4079,7 +4077,7 @@ vec4 moVelCell(ivec2 c, int vw, int vh) {
     c = clamp(c, ivec2(0), ivec2(vw - 1, vh - 1));
     return mo_vel[c.y * vw + c.x];
 }
-// bilinear over the 4 nearest cells. kR > 0: cells whose guide luma differs from the pixel's own luma count less (edge snap at pixel precision).
+// bilinear over the 4 nearest cells. kR > 0: cells whose guide luma differs from the local smoothed luma count less (smooth edge snap).
 vec4 moVelAt(vec2 q, int vw, int vh, float pixLuma, float kR) {
     vec2 g = q * (1.0 / MO_VEL_CELL) - vec2(0.5);
     ivec2 i0 = ivec2(floor(g));
@@ -4091,48 +4089,56 @@ vec4 moVelAt(vec2 q, int vw, int vh, float pixLuma, float kR) {
     vec4 w4 = vec4((1.0 - t.x) * (1.0 - t.y), t.x * (1.0 - t.y), (1.0 - t.x) * t.y, t.x * t.y);
     if (kR > 0.0) {
         vec4 dl = vec4(pixLuma - a.z, pixLuma - b.z, pixLuma - c.z, pixLuma - d.z);
-        w4 *= exp(-kR * dl * dl) + vec4(0.002);
+        w4 *= exp(-kR * dl * dl) + vec4(0.025);
     }
     float ws = max(w4.x + w4.y + w4.z + w4.w, 1e-6);
     return (a * w4.x + b * w4.y + c * w4.z + d * w4.w) / ws;
 }
 
 // ---- the streak ---------------------------------------------------------------------------------------------------------------------
-// q = pixel centre (after the optional Glitch Edge tear), q0 = the untouched pixel centre (jitter seed), pre = the untouched pixel (linear when moLin).
-// Returns pre unchanged when the pixel is static (speed below the motion threshold) or the streak is shorter than half a pixel.
 vec3 moStreak(vec2 q, vec2 q0, vec3 pre, float pixLuma, int cur, int w, int h, int vw, int vh) {
     vec2 frame = vec2(float(w), float(h));
     float snap = clamp(MOS(MO_SNAP), 0.0, 1.0);
-    vec4 vv = moVelAt(q, vw, vh, pixLuma, 225.0 * snap * snap);   // pixel-level snap is weaker than the cell-level one (the guide is one pixel, not a block)
-    vec2 vpx = vv.xy;                                             // pixels / frame
+    vec4 vv = moVelAt(q, vw, vh, pixLuma, 10.0 * snap * snap);    // gentle pixel-level snap matching smoothed cell guide
+    vec2 vpx = vv.xy;
     float thr = max(MOS(MO_THRESH), 0.0);
-    float speed = length(vpx / frame);                            // UV per frame: the same number at 720p and 4K
-    if (speed < thr || vv.w < 0.5) return pre;                    // static: untouched (bit-exact when nothing else changed the pixel)
-    float knee = smoothstep(thr, thr * 1.5 + 1e-5, speed);        // fade in just above the threshold so the blur has no hard edge
-    vec2 span = vpx * (clamp(MOS(MO_SHUTTER), 0.0, 2.0) * knee);  // whole streak in px (velocity * shutter)
+    float speed = length(vpx / frame);
+    if (speed < thr || vv.w < 0.5) return pre;
+    float knee = smoothstep(thr, thr * 1.5 + 1e-5, speed);
+    vec2 span = vpx * (clamp(MOS(MO_SHUTTER), 0.0, 2.0) * knee);
     float L = length(span);
-    float maxL = max(MOS(MO_MAXBLUR), 0.0) * length(frame);       // a glitch vector can never smear across the frame
+    float maxL = max(MOS(MO_MAXBLUR), 0.0) * length(frame);
     if (L > maxL) { span *= maxL / L; L = maxL; }
     if (L < 0.5) return pre;
 
     int nMax = int(clamp(MOS(MO_SAMPLES), 4.0, 48.0) + 0.5);
-    int n = int(clamp(ceil(L / 1.5), 4.0, float(nMax)));          // short streaks need fewer samples
-    bool bilin = (L / float(n)) < 2.0;                            // dense taps: bilinear; sparse taps (long streaks): nearest + jitter is enough and 4x cheaper
+    int n = int(clamp(ceil(L), 6.0, float(nMax)));                // dense taps for smooth streaks
     float phase = clamp(MOS(MO_PHASE), -0.5, 0.5);
     float p = clamp(MOS(MO_STREAK), 1.0, 4.0);
     bool boost = p > 1.001;
-    float jit = moIGN(q0);                                        // per pixel, no time term (a changing pattern would flicker from frame to frame)
+    float jit = moIGN(q0);
+    float stepPx = L / float(n);
+    bool sub2 = stepPx > 1.75;                                    // sub-stepped bilinear bridging prevents dotted stipple on Fast Preview / extreme blur
 
     vec3 acc = vec3(0.0);
+    float wsum = 0.0;
     for (int i = 0; i < n; i++) {
-        float u = phase - 0.5 + (float(i) + jit) / float(n);      // exposure interval [phase - 0.5, phase + 0.5]
-        vec2 pos = q - span * u;                                  // content at q during the exposure came from q - v * u
+        float uFrac = (float(i) + jit) / float(n);
+        float u = phase - 0.5 + uFrac;
+        vec2 pos = q - span * u;
         vec3 c;
-        if (bilin) c = moSample(cur, pos, w, h);
-        else c = moIn(moRgb(moLoadU(cur, ivec2(floor(pos)), w, h)));
-        acc += boost ? pow(max(c, vec3(1e-5)), vec3(p)) : c;
+        if (sub2) {
+            vec2 ds = span * (0.25 / float(n));
+            c = 0.5 * (moSample(cur, pos - ds, w, h) + moSample(cur, pos + ds, w, h));
+        } else {
+            c = moSample(cur, pos, w, h);                         // always bilinear
+        }
+        float env = 0.65 + 0.35 * cos((uFrac - 0.5) * 6.2831853);
+        vec3 val = boost ? pow(max(c, vec3(1e-5)), vec3(p)) : c;
+        acc += val * env;
+        wsum += env;
     }
-    vec3 m = acc / float(n);
+    vec3 m = acc / max(wsum, 1e-5);
     return boost ? pow(max(m, vec3(1e-6)), vec3(1.0 / p)) : m;
 }
 
@@ -4174,7 +4180,15 @@ void executeMotionRender(ivec2 coord, int w, int h) {
     vec3 pre0 = moIn(moRgb(srcWord));
     vec3 pre = (q == q0) ? pre0 : moSample(cur, q, w, h);
     vec3 res = pre;
-    if (haveFlow) res = moStreak(q, q0, pre, moLuma8(srcWord), cur, w, h, vw, vh);
+    if (haveFlow) {
+        ivec2 qc = ivec2(round(q - 0.5));
+        float smoothLuma = 0.40 * moLuma8(moLoadU(cur, qc, w, h)) + 0.15 * (
+            moLuma8(moLoadU(cur, qc + ivec2( 2,  0), w, h)) +
+            moLuma8(moLoadU(cur, qc + ivec2(-2,  0), w, h)) +
+            moLuma8(moLoadU(cur, qc + ivec2( 0,  2), w, h)) +
+            moLuma8(moLoadU(cur, qc + ivec2( 0, -2), w, h)));
+        res = moStreak(q, q0, pre, smoothLuma, cur, w, h, vw, vh);
+    }
 
     // per-effect opacity + custom blend (batch 4 pattern), then "blend with original"
     vec3 col = fxMix(pre0, res, MOS(1), MOS(2));
